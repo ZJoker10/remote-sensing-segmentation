@@ -8,6 +8,16 @@ shadow-based height estimate.
 model that segments **buildings and water together** at **0.706 water IoU** on
 LoveDA. Everything runs locally; no images leave the machine.
 
+> **Provenance:** these are results reported from prior local runs. The WHU and
+> LoveDA datasets, trained checkpoints, and pretrained encoder weights are
+> gitignored and **not** included in this repository, so the metrics cannot be
+> re-verified from a clean clone without authorized data/weights and retraining.
+> The no-checkpoint preview below is **not model inference** and produces no
+> model score. See [Datasets and licensing](#datasets-and-licensing) and the
+> companion [satellite-building-segmentation](https://github.com/ZJoker10/satellite-building-segmentation)
+> repository (a separate notebook/model run — its scores are not comparable to
+> these as one model or benchmark).
+
 ![Building segmentation on a WHU test tile](docs/building_example.png)
 
 ---
@@ -67,7 +77,40 @@ it finds more buildings and accepts slightly more false positives.
 
 ## Quick start
 
-### Upload app
+### No-checkpoint preview (synthetic only — not model inference)
+
+No checkpoints, datasets, or user images are needed for the UI preview. Start
+the app normally:
+
+```bash
+python app/server.py --port 7860 --device cpu
+```
+
+Open `http://127.0.0.1:7860` and press **Run synthetic preview (not inference)**
+(or `POST /api/preview`). This path:
+
+- generates a deterministic 512×512 synthetic scene of simple shapes inside the
+  server — it **never loads a model**, never bundles/downloads weights, and
+  never consumes an uploaded image;
+- reuses the existing postprocess/overlay/summary code only to show the UI and
+  download flow, and stamps every generated image and response with
+  `synthetic_preview_not_inference` / `not model inference`;
+- writes `outputs/<timestamp>-synthetic-preview/` including `preview.json`
+  with `"checkpoint_used": false`, `"model_inference": false`, and
+  `"synthetic": true`;
+- is **not** a segmentation score and is not a substitute for checkpoint
+  inference.
+
+CPU preview smoke check (server + `/api/preview` + generated artefacts, no
+weights/data used):
+
+```bash
+/usr/bin/python3.12 tools/smoke_preview.py
+```
+
+This smoke test leaves real checkpoint inference unverified.
+
+### Upload app — real inference (authorized checkpoint required)
 
 Windows — double-click `start_app.bat`. Everything else:
 
@@ -77,7 +120,30 @@ python app/server.py --device cpu       # leave the GPU free
 ```
 
 Open `http://127.0.0.1:7860`, drop in imagery, press **Segment images**. Outputs
-land in `outputs/<timestamp>/`.
+land in `outputs/<timestamp>/`. Without a checkpoint the app says
+`no checkpoint found` and only the synthetic preview button is usable.
+
+Real inference requires data/weights you are authorized to use:
+
+| Asset | Expected location (from `configs/config.yaml`) | Notes |
+|---|---|---|
+| WHU Building Dataset | `data/WHU/` | research use only |
+| LoveDA | `data/LoveDA/` | non-commercial use |
+| Phase 1 checkpoint (buildings) | `checkpoints/phase1_best.pth` | train with `python train.py --phase 1` |
+| Phase 5 checkpoint (buildings + water) | `checkpoints/phase5_multihead_best.pth` | train with `python train_multihead.py --epochs 20 --tag phase5` |
+| SatMAE++ encoder weights (phases 2–4) | `weights/satmae_pp.pth` | research use only; phases 2–4 are diagnostic |
+| SAM weights (phase 4) | `weights/sam_vit_h.pth` | optional, only for pseudo-labels |
+
+**Do not commit or redistribute datasets or checkpoints.** Current research and
+non-commercial restrictions apply (see [Datasets and licensing](#datasets-and-licensing));
+trained checkpoints inherit those restrictions and are not redistributable for
+commercial use. No trained checkpoints are bundled in this repo. If you have
+authorized assets in those locations, the existing app (`app/server.py`),
+CLI (`predict.py`), tiled inference (`rs_core.inference`), evaluation scripts
+(`tools/eval_whu_test.py`, `tools/eval_phase5.py`), and
+`tools/smoke_app.py` (needs a real WHU test tile + checkpoint) exercise real
+inference. With the checkpoints/data absent, this phase only verified the CPU
+synthetic preview smoke above; real checkpoint inference was **not** run.
 
 Set the **ground sample distance** (m/pixel) to get m² areas and heights — 0.30
 for both WHU and LoveDA. Without it the app reports pixel counts only, rather
@@ -191,7 +257,24 @@ That means **the trained checkpoints are not redistributable for commercial use*
 and this repo is not a commercial product. Download the datasets yourself:
 [WHU](http://gpcv.whu.edu.cn/data/building_dataset.html) ·
 [LoveDA](https://zenodo.org/records/5706578). Neither is committed here, and
-`checkpoints/`, `runs/`, `data/` and `outputs/` are all gitignored.
+`checkpoints/`, `runs/`, `weights/`, `data/` and `outputs/` are all gitignored.
+No trained weights or encoder checkpoints are bundled with this repository, and
+none should be shared or published by users who obtain them under these terms.
+
+Metric provenance in this README:
+
+- **WHU building 0.8841 test IoU / 0.9385 F1** — phase 1 ResNet34 U-Net,
+  held-out WHU test split (2 416 tiles), global pixel counts accumulated with
+  `utils.metrics.SegmentationMetrics` at sigmoid threshold 0.5
+  (`tools/eval_whu_test.py --phase 1 --checkpoint checkpoints/phase1_best.pth`).
+- **LoveDA water 0.7064 IoU / 0.8279 F1** (and building 0.6597 / 0.7949) —
+  phase 5 two-head model, 20 epochs, LoveDA `Val` split, fixed-stride sample of
+  62 of 1 669 tiles (every 27th, unfiltered), full 1024×1024 tiles through the
+  app's tiled inference, threshold 0.5, global pixel TP/FP/FN over 10 050 704
+  valid pixels (`tools/eval_phase5.py --limit 60`).
+- These numbers come from prior local runs with authorized data/checkpoints;
+  they are not reproducible from this checkout alone until those assets are
+  trained or obtained under the terms above.
 
 ---
 
@@ -239,7 +322,8 @@ python tools/verify_saved_state.py   # checkpoint integrity + strict model load
 python tools/check_loveda.py         # dataset pairing, ids, split counts
 python tools/test_resume.py          # schedule and resume arithmetic
 python tools/test_height.py          # solar position and shadow geometry
-python tools/smoke_app.py            # app end-to-end on CPU
+python tools/smoke_preview.py        # synthetic no-checkpoint preview on CPU (not inference)
+python tools/smoke_app.py            # real checkpoint app end-to-end on CPU (needs data + checkpoint)
 ```
 
 ---
@@ -258,6 +342,11 @@ python tools/smoke_app.py            # app end-to-end on CPU
   in the app means height above ground plus volume, not depth below it.
 - Phases 2–4 are retained as evidence of a diagnosed bug, not as recommended
   models.
+- The separate
+  [satellite-building-segmentation](https://github.com/ZJoker10/satellite-building-segmentation)
+  repo is a companion experiment (SatMAE++/SwinUNet notebook, per-image test
+  metric) with its own reported result. It is not the same model or benchmark:
+  do not compare its 0.8083 figure to this repo's 0.8841 as one score.
 
 ## License
 

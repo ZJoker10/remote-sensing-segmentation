@@ -1,0 +1,199 @@
+"""CPU smoke test for the clearly-labelled synthetic no-checkpoint preview.
+
+This does NOT test model inference and does NOT require checkpoints, datasets,
+or user images. It starts app/server.py on CPU, checks that ``/health``
+advertises the synthetic preview as non-inference, posts to ``/api/preview``,
+and verifies that every generated artefact is labelled as synthetic.
+
+Usage:
+    /usr/bin/python3.12 tools/smoke_preview.py
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+PORT = int(os.environ.get("SMOKE_PORT", "7872"))
+BASE = f"http://127.0.0.1:{PORT}"
+OUT = Path(os.environ.get("SMOKE_TMP", "/tmp/opencode"))
+OUT.mkdir(parents=True, exist_ok=True)
+
+failures: list[str] = []
+
+
+def check(cond: bool, msg: str) -> None:
+    print(("  PASS  " if cond else "  FAIL  ") + msg)
+    if not cond:
+        failures.append(msg)
+
+
+def http(path: str, method: str = "GET", body: bytes | None = None,
+         ctype: str = "application/json"):
+    req = urllib.request.Request(BASE + path, data=body, method=method)
+    if body is not None:
+        req.add_header("Content-Type", ctype)
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.status, r.read(), r.headers.get("Content-Type", "")
+
+
+def dump_log(path: Path, tail: int = 60) -> None:
+    if not path.is_file():
+        return
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    print(f"\n[preview-smoke] --- server output (last {tail} lines) ---")
+    for line in lines[-tail:]:
+        print("  " + line)
+    print("[preview-smoke] --- end server output ---\n")
+
+
+def main() -> int:
+    env = {**os.environ}
+    env.pop("PYTHONPATH", None)
+    log_path = OUT / "rs_preview_smoke_server.log"
+    log_file = open(log_path, "w", encoding="utf-8")
+    print(f"[preview-smoke] starting server on port {PORT} (CPU, no checkpoint)")
+    proc = subprocess.Popen(
+        [sys.executable, "app/server.py", "--port", str(PORT),
+         "--no-browser", "--device", "cpu"],
+        cwd=str(ROOT), env=env,
+        stdout=log_file, stderr=subprocess.STDOUT, text=True,
+    )
+    run_dir = None
+    try:
+        health = None
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                dump_log(log_path)
+                raise SystemExit("server exited before becoming ready")
+            try:
+                _, body, _ = http("/health")
+                health = json.loads(body)
+                break
+            except (urllib.error.URLError, ConnectionError, OSError):
+                time.sleep(0.5)
+        if health is None:
+            raise SystemExit("server did not become ready in 90 s")
+
+        preview = health.get("preview", {})
+        print(f"[preview-smoke] /health -> device={health['device']} "
+              f"phases={sorted(health.get('phases', {}))} preview={preview.get('mode')}")
+        check(health.get("device") == "cpu", "server runs on CPU")
+        check(health.get("phases") == {}, "no checkpoint is discovered or required")
+        check(preview.get("available") is True, "preview advertised in /health")
+        check(preview.get("mode") == "synthetic_preview_not_inference",
+              "health labels preview as synthetic_preview_not_inference")
+        check(preview.get("checkpoint_required") is False,
+              "health states no checkpoint is required")
+        check(preview.get("model_inference") is False,
+              "health states preview is not model inference")
+        check("SYNTHETIC PREVIEW ONLY" in str(preview.get("notice", "")),
+              "health notice clearly says SYNTHETIC PREVIEW ONLY")
+
+        status, body, ctype = http("/")
+        check(status == 200 and b"No-checkpoint preview" in body,
+              "GET / serves UI with no-checkpoint preview section")
+        check(b"not model inference" in body, "UI labels preview as not model inference")
+
+        # No image is uploaded or consumed: only analysis parameters are sent.
+        payload = {"threshold": 0.5, "gsd_m": 0.30, "min_area_m2": 20}
+        print("[preview-smoke] POST /api/preview (generated shapes, no checkpoint)")
+        t0 = time.time()
+        status, body, _ = http("/api/preview", "POST",
+                               json.dumps(payload).encode(), "application/json")
+        elapsed = time.time() - t0
+        data = json.loads(body)
+        check(status == 200, f"/api/preview returned 200 ({elapsed:.2f}s)")
+        check(data.get("mode") == "synthetic_preview_not_inference",
+              "response mode is synthetic_preview_not_inference")
+        check(data.get("synthetic") is True, "response marked synthetic=true")
+        check(data.get("checkpoint_used") is False, "response checkpoint_used=false")
+        check(data.get("model_inference") is False, "response model_inference=false")
+        check("SYNTHETIC PREVIEW ONLY" in str(data.get("notice", "")),
+              "response carries synthetic notice")
+        check(data.get("phase") is None, "response reports no model phase")
+
+        results = data.get("results", [])
+        check(len(results) == 1, "one synthetic preview result returned")
+        if results:
+            r = results[0]
+            s = r["stats"]
+            print(f"[preview-smoke] stats: {s['instances']} generated buildings, "
+                  f"{s['coverage_pct']}% coverage, {s['seconds']}s")
+            check(r.get("synthetic") is True, "result marked synthetic")
+            check(r.get("mode") == "synthetic_preview_not_inference",
+                  "result carries preview mode")
+            check(s.get("synthetic") is True and s.get("mode") == data["mode"],
+                  "stats marked synthetic with preview mode")
+            check(s.get("instances", 0) > 0, "generated buildings present")
+            check(s.get("width") == 512 and s.get("height_px") == 512,
+                  "synthetic preview is 512x512")
+            check(s.get("height_available") is False,
+                  "height explicitly unavailable for synthetic preview")
+
+            for label, url in [("overlay", r["overlay"]),
+                               ("input", r["input"])]:
+                st, raw, ct = http(url)
+                check(st == 200 and raw.startswith(b"\x89PNG") and "png" in ct,
+                      f"{label} PNG downloads ({len(raw) // 1024} KiB)")
+                img = Image.open(io.BytesIO(raw)).convert("RGB")
+                top = img.crop((0, 0, img.width, 24))
+                # Stamped banner uses dark background + warm text; assert the
+                # image is not an unlabelled generated scene.
+                colors = top.getcolors(maxcolors=100000) or []
+                check(len(colors) > 1, f"{label} PNG carries burned-in preview label")
+            for cls in ("building", "water"):
+                st, raw, _ = http(r["masks"][cls])
+                check(st == 200 and raw.startswith(b"\x89PNG"),
+                      f"synthetic {cls} mask downloads")
+                st, raw, _ = http(r["probs"][cls])
+                check(st == 200 and raw.startswith(b"\x89PNG"),
+                      f"synthetic {cls} probability PNG downloads")
+
+        st, body, _ = http(f"/outputs/{data['run']}/summary.csv")
+        check(st == 200 and b"building_coverage_pct" in body,
+              "synthetic summary.csv downloads")
+        st, body, _ = http(data["metadata"])
+        meta = json.loads(body)
+        check(meta.get("checkpoint_used") is False and
+              meta.get("model_inference") is False and meta.get("synthetic") is True,
+              "preview.json metadata marks no checkpoint / not inference")
+
+        run_dir = ROOT / "outputs" / data["run"]
+    except BaseException:
+        dump_log(log_path)
+        raise
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log_file.close()
+        if run_dir is not None and run_dir.is_dir():
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    print()
+    if failures:
+        print(f"PREVIEW SMOKE FAILED ({len(failures)}):")
+        for item in failures:
+            print("  - " + item)
+        return 1
+    print("PREVIEW SMOKE PASSED (synthetic preview only; real inference not tested)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
