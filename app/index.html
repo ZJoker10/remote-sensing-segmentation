@@ -329,13 +329,14 @@
     </div>
 
     <div class="card" style="margin-top:20px">
-      <h2>No-checkpoint preview</h2>
+      <h2>No-checkpoint preview — SYNTHETIC DEMO</h2>
       <p class="note" style="margin-top:0">
         Synthetic shapes only &mdash; <b>not model inference</b>. No checkpoint is
-        loaded, bundled, or downloaded, and no user image is used.
+        loaded, bundled, or downloaded, and no user image is used. Exports are
+        named and labeled as synthetic demos.
       </p>
       <button class="primary" id="previewBtn" style="background:linear-gradient(135deg, var(--warn), #e8a55a)">
-        Run synthetic preview (not inference)
+        Run synthetic demo (not inference)
       </button>
       <div id="previewStatus" class="note"></div>
     </div>
@@ -401,7 +402,7 @@ async function init() {
     const entries = Object.entries(state.phases);
     if (!entries.length) {
       sel.innerHTML = "<option>no checkpoint found</option>";
-      setStatus("No trained checkpoint available. Use the synthetic preview below, or add authorized checkpoints for real inference.", true);
+      setStatus("No trained checkpoint available. Use the synthetic demo preview below, or add authorized checkpoints for real inference.", true);
       return;
     }
     for (const [id, label] of entries) {
@@ -605,7 +606,7 @@ $("previewBtn").addEventListener("click", async () => {
   if (state.busy) return;
   state.busy = true;
   $("previewBtn").disabled = true;
-  $("previewBtn").textContent = "Generating synthetic preview…";
+  $("previewBtn").textContent = "Generating synthetic demo…";
   setStatus("Generating synthetic shapes — no checkpoint is loaded.");
   const gallery = $("results");
   gallery.innerHTML = "";
@@ -626,7 +627,7 @@ $("previewBtn").addEventListener("click", async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || res.statusText);
     renderResults(data);
-    msg = "Synthetic preview complete — generated shapes only; no model inference or score.";
+    msg = "SYNTHETIC DEMO complete — generated shapes only; no model inference or score.";
   } catch (err) {
     failed = true;
     msg = "Preview failed: " + err.message;
@@ -634,7 +635,7 @@ $("previewBtn").addEventListener("click", async () => {
   } finally {
     state.busy = false;
     $("previewBtn").disabled = false;
-    $("previewBtn").textContent = "Run synthetic preview (not inference)";
+    $("previewBtn").textContent = "Run synthetic demo (not inference)";
     refreshReady();
     setStatus(msg, failed);
   }
@@ -651,7 +652,7 @@ function renderResults(data) {
   if (isPreview) {
     const notice = document.createElement("div");
     notice.className = "banner";
-    notice.textContent = data.notice || "SYNTHETIC PREVIEW ONLY: generated shapes, no checkpoint loaded, not model inference.";
+    notice.textContent = data.notice || "SYNTHETIC DEMO ONLY: generated shapes, no checkpoint loaded, not model inference.";
     gallery.appendChild(notice);
   }
 
@@ -676,17 +677,17 @@ function renderResults(data) {
 
     const views = [];
     if (r.input) {
-      views.push(`<div class="view"><div class="cap">${isPreview ? "Synthetic input (generated)" : "Input"}</div>
+      views.push(`<div class="view"><div class="cap">${isPreview ? "Synthetic demo input (generated)" : "Input"}</div>
         <a href="${r.input}" target="_blank"><img src="${r.input}" alt="input" /></a></div>`);
     }
-    views.push(`<div class="view"><div class="cap">${isPreview ? "Synthetic overlay (not inference)" : "Overlay"}</div>
+    views.push(`<div class="view"><div class="cap">${isPreview ? "Synthetic demo overlay (not inference)" : "Overlay"}</div>
         <a href="${r.overlay}" target="_blank"><img src="${r.overlay}" alt="overlay" /></a></div>`);
     if (r.masks.building) {
-      views.push(`<div class="view"><div class="cap">${isPreview ? "Synthetic building mask" : "Building mask"}</div>
+      views.push(`<div class="view"><div class="cap">${isPreview ? "Synthetic demo building mask" : "Building mask"}</div>
         <a href="${r.masks.building}" target="_blank"><img src="${r.masks.building}" alt="building mask" /></a></div>`);
     }
     if (r.masks.water) {
-      views.push(`<div class="view water"><div class="cap">${isPreview ? "Synthetic water mask" : "Water mask"}</div>
+      views.push(`<div class="view water"><div class="cap">${isPreview ? "Synthetic demo water mask" : "Water mask"}</div>
         <a href="${r.masks.water}" target="_blank"><img src="${r.masks.water}" alt="water mask" /></a></div>`);
     }
 
@@ -705,11 +706,13 @@ function renderResults(data) {
          — an estimate assuming flat ground and north-up imagery, not a survey.</p>`
       : (height.reason ? `<p class="note">Height not reported: ${escapeHtml(height.reason)}</p>` : "");
 
+    const summaryUrl = data.summary || `/outputs/${data.run}/summary.csv`;
+
     el.innerHTML = `
-      ${isPreview ? `<div class="banner">SYNTHETIC PREVIEW — NOT MODEL INFERENCE. Generated shapes only; no checkpoint was loaded and these numbers are not a model score.</div>` : ""}
+      ${isPreview ? `<div class="banner">SYNTHETIC DEMO — NOT MODEL INFERENCE. Generated shapes only; no checkpoint was loaded and these numbers are not a model score.</div>` : ""}
       <div class="head">
         <h3>${escapeHtml(r.name)}</h3>
-        <span class="meta">${isPreview ? "synthetic preview &middot; " : ""}${s.width} × ${s.height_px} px &middot; ${s.seconds}s</span>
+        <span class="meta">${isPreview ? "synthetic demo &middot; " : ""}${s.width} × ${s.height_px} px &middot; ${s.seconds}s</span>
       </div>
 
       <div class="views">${views.join("")}</div>
@@ -721,25 +724,25 @@ function renderResults(data) {
                    s.total_area_m2 === null ? "na" : "")}
         ${waterCard}
         ${heightCards}
-        ${statCard("Mean conf.", s.mean_confidence ? s.mean_confidence.toFixed(3) : "—")}
-        ${isPreview ? statCard("Mode", "synthetic preview", "est") : ""}
+        ${statCard(isPreview ? "Generated score" : "Mean conf.", s.mean_confidence ? s.mean_confidence.toFixed(3) : "—")}
+        ${isPreview ? statCard("Mode", "SYNTHETIC DEMO", "est") : ""}
       </div>
       ${heightNote}
 
       <details class="more">
         <summary>Per-building table (${r.instance_list.length} detected, showing 40)</summary>
         <table class="inst">
-          <thead><tr><th>#</th><th>Area</th><th>Area (m²)</th><th>Confidence</th><th>Height</th></tr></thead>
+          <thead><tr><th>#</th><th>Area</th><th>Area (m²)</th><th>${isPreview ? "Generated score" : "Confidence"}</th><th>Height</th></tr></thead>
           <tbody>${instRows}</tbody>
         </table>
       </details>
 
       <div class="downloads">
-        <a href="${r.overlay}" download>${isPreview ? "Synthetic overl" : "Overl"}ay PNG</a>
-        ${r.masks.building ? `<a href="${r.masks.building}" download>${isPreview ? "Synthetic b" : "B"}uilding mask</a>` : ""}
-        ${r.masks.water ? `<a href="${r.masks.water}" download>${isPreview ? "Synthetic w" : "W"}ater mask</a>` : ""}
-        <a href="/outputs/${data.run}/summary.csv" download>${isPreview ? "Synthetic summary CSV" : "Summary CSV"}</a>
-        ${data.metadata ? `<a href="${data.metadata}" download>Preview metadata JSON</a>` : ""}
+        <a href="${r.overlay}" download>${isPreview ? "SYNTHETIC DEMO overlay" : "Overlay"} PNG</a>
+        ${r.masks.building ? `<a href="${r.masks.building}" download>${isPreview ? "SYNTHETIC DEMO building mask" : "Building mask"}</a>` : ""}
+        ${r.masks.water ? `<a href="${r.masks.water}" download>${isPreview ? "SYNTHETIC DEMO water mask" : "Water mask"}</a>` : ""}
+        <a href="${summaryUrl}" download>${isPreview ? "SYNTHETIC DEMO summary CSV" : "Summary CSV"}</a>
+        ${data.metadata ? `<a href="${data.metadata}" download>${isPreview ? "SYNTHETIC DEMO metadata JSON" : "Preview metadata JSON"}</a>` : ""}
       </div>
     `;
     gallery.appendChild(el);

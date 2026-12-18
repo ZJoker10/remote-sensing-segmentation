@@ -3,7 +3,7 @@
 This does NOT test model inference and does NOT require checkpoints, datasets,
 or user images. It starts app/server.py on CPU, checks that ``/health``
 advertises the synthetic preview as non-inference, posts to ``/api/preview``,
-and verifies that every generated artefact is labelled as synthetic.
+and verifies that every generated artefact is named/labeled as synthetic demo.
 
 Usage:
     /usr/bin/python3.12 tools/smoke_preview.py
@@ -11,6 +11,7 @@ Usage:
 
 from __future__ import annotations
 
+import csv
 import io
 import json
 import os
@@ -30,6 +31,8 @@ BASE = f"http://127.0.0.1:{PORT}"
 OUT = Path(os.environ.get("SMOKE_TMP", "/tmp/opencode"))
 OUT.mkdir(parents=True, exist_ok=True)
 
+HEADER_PX = 26
+PREVIEW_SIZE = 512
 failures: list[str] = []
 
 
@@ -56,6 +59,35 @@ def dump_log(path: Path, tail: int = 60) -> None:
     for line in lines[-tail:]:
         print("  " + line)
     print("[preview-smoke] --- end server output ---\n")
+
+
+def _check_labeled_png(label: str, raw: bytes, kind: str) -> None:
+    img = Image.open(io.BytesIO(raw))
+    check(img.size == (PREVIEW_SIZE, PREVIEW_SIZE + HEADER_PX),
+          f"{label} PNG is {PREVIEW_SIZE}x{PREVIEW_SIZE + HEADER_PX} "
+          f"(label header added above raw {PREVIEW_SIZE}x{PREVIEW_SIZE})")
+    expected_mode = "RGB" if kind == "rgb" else "L"
+    check(img.mode == expected_mode,
+          f"{label} PNG mode is {img.mode} (expected {expected_mode})")
+    header = img.crop((0, 0, img.width, HEADER_PX))
+    check(len(header.getcolors(maxcolors=100000) or []) > 1,
+          f"{label} PNG has visible burned-in SYNTHETIC DEMO header")
+    content = img.crop((0, HEADER_PX, img.width, img.height))
+    if kind == "mask":
+        values = set(content.getdata())
+        check(values <= {0, 255} and len(values) == 2,
+              f"{label} raw mask values below header are unchanged binary "
+              f"(0/255): {sorted(values)}")
+        return values
+    if kind == "prob":
+        values = set(content.getdata())
+        check(len(values) > 1,
+              f"{label} raw probability values below header are unchanged "
+              f"(non-constant): {sorted(values)}")
+        return values
+    colors = content.getcolors(maxcolors=1000000) or []
+    check(len(colors) > 1, f"{label} raw image content below header is non-constant")
+    return None
 
 
 def main() -> int:
@@ -99,12 +131,15 @@ def main() -> int:
               "health states no checkpoint is required")
         check(preview.get("model_inference") is False,
               "health states preview is not model inference")
-        check("SYNTHETIC PREVIEW ONLY" in str(preview.get("notice", "")),
-              "health notice clearly says SYNTHETIC PREVIEW ONLY")
+        check(preview.get("synthetic_demo") is True,
+              "health marks preview synthetic_demo")
+        check("SYNTHETIC DEMO ONLY" in str(preview.get("notice", "")),
+              "health notice clearly says SYNTHETIC DEMO ONLY")
 
         status, body, ctype = http("/")
         check(status == 200 and b"No-checkpoint preview" in body,
               "GET / serves UI with no-checkpoint preview section")
+        check(b"SYNTHETIC DEMO" in body, "UI labels preview as SYNTHETIC DEMO")
         check(b"not model inference" in body, "UI labels preview as not model inference")
 
         # No image is uploaded or consumed: only analysis parameters are sent.
@@ -119,11 +154,14 @@ def main() -> int:
         check(data.get("mode") == "synthetic_preview_not_inference",
               "response mode is synthetic_preview_not_inference")
         check(data.get("synthetic") is True, "response marked synthetic=true")
+        check(data.get("synthetic_demo") is True, "response marked synthetic_demo=true")
         check(data.get("checkpoint_used") is False, "response checkpoint_used=false")
         check(data.get("model_inference") is False, "response model_inference=false")
-        check("SYNTHETIC PREVIEW ONLY" in str(data.get("notice", "")),
-              "response carries synthetic notice")
+        check("SYNTHETIC DEMO ONLY" in str(data.get("notice", "")),
+              "response carries synthetic demo notice")
         check(data.get("phase") is None, "response reports no model phase")
+        check("-synthetic-demo" in data.get("run", ""),
+              "run directory name contains -synthetic-demo")
 
         results = data.get("results", [])
         check(len(results) == 1, "one synthetic preview result returned")
@@ -138,40 +176,74 @@ def main() -> int:
             check(s.get("synthetic") is True and s.get("mode") == data["mode"],
                   "stats marked synthetic with preview mode")
             check(s.get("instances", 0) > 0, "generated buildings present")
-            check(s.get("width") == 512 and s.get("height_px") == 512,
-                  "synthetic preview is 512x512")
+            check(s.get("width") == PREVIEW_SIZE and s.get("height_px") == PREVIEW_SIZE,
+                  "synthetic preview source is 512x512")
             check(s.get("height_available") is False,
                   "height explicitly unavailable for synthetic preview")
 
-            for label, url in [("overlay", r["overlay"]),
-                               ("input", r["input"])]:
+            image_checks = [
+                ("input", r["input"]),
+                ("overlay", r["overlay"]),
+            ]
+            for cls in ("building", "water"):
+                image_checks.append((f"{cls} mask", r["masks"][cls]))
+                image_checks.append((f"{cls} probability", r["probs"][cls]))
+            for label, url in image_checks:
+                basename = Path(url).name
+                check("synthetic-demo" in basename,
+                      f"{label} filename is synthetic-demo: {basename}")
                 st, raw, ct = http(url)
                 check(st == 200 and raw.startswith(b"\x89PNG") and "png" in ct,
                       f"{label} PNG downloads ({len(raw) // 1024} KiB)")
-                img = Image.open(io.BytesIO(raw)).convert("RGB")
-                top = img.crop((0, 0, img.width, 24))
-                # Stamped banner uses dark background + warm text; assert the
-                # image is not an unlabelled generated scene.
-                colors = top.getcolors(maxcolors=100000) or []
-                check(len(colors) > 1, f"{label} PNG carries burned-in preview label")
-            for cls in ("building", "water"):
-                st, raw, _ = http(r["masks"][cls])
-                check(st == 200 and raw.startswith(b"\x89PNG"),
-                      f"synthetic {cls} mask downloads")
-                st, raw, _ = http(r["probs"][cls])
-                check(st == 200 and raw.startswith(b"\x89PNG"),
-                      f"synthetic {cls} probability PNG downloads")
+                if st == 200 and raw.startswith(b"\x89PNG"):
+                    if label in ("input", "overlay"):
+                        kind = "rgb"
+                    elif label.endswith(" mask"):
+                        kind = "mask"
+                    else:
+                        kind = "prob"
+                    _check_labeled_png(label, raw, kind)
 
-        st, body, _ = http(f"/outputs/{data['run']}/summary.csv")
-        check(st == 200 and b"building_coverage_pct" in body,
-              "synthetic summary.csv downloads")
-        st, body, _ = http(data["metadata"])
+        summary_url = data.get("summary", "")
+        check(Path(summary_url).name == "synthetic-demo_summary.csv",
+              f"response summary URL is synthetic-demo_summary.csv: {summary_url}")
+        st, body, _ = http(summary_url)
+        check(st == 200, "synthetic summary CSV downloads")
+        rows = list(csv.DictReader(io.StringIO(body.decode("utf-8"))))
+        check(bool(rows) and len(rows) == 1, "summary CSV has one result row")
+        if rows:
+            fieldnames = list(rows[0].keys())
+            check("synthetic_demo" in fieldnames,
+                  "summary CSV has per-row synthetic_demo marker column")
+            check("generated_score" in fieldnames,
+                  "summary CSV has generated_score column")
+            check("mean_confidence" not in fieldnames,
+                  "summary CSV does not label preview score as mean_confidence")
+            check(rows[0].get("synthetic_demo") == "SYNTHETIC DEMO",
+                  "summary CSV row is marked SYNTHETIC DEMO")
+            check(rows[0].get("generated_score", "") != "",
+                  "summary CSV generated_score is populated")
+
+        meta_url = data.get("metadata", "")
+        check(Path(meta_url).name == "synthetic-demo_preview.json",
+              f"response metadata URL is synthetic-demo_preview.json: {meta_url}")
+        st, body, _ = http(meta_url)
         meta = json.loads(body)
-        check(meta.get("checkpoint_used") is False and
-              meta.get("model_inference") is False and meta.get("synthetic") is True,
-              "preview.json metadata marks no checkpoint / not inference")
+        check(meta.get("mode") == "synthetic_preview_not_inference" and
+              meta.get("checkpoint_used") is False and
+              meta.get("model_inference") is False and
+              meta.get("synthetic") is True and
+              meta.get("synthetic_demo") is True,
+              "synthetic-demo metadata marks no checkpoint / not inference")
 
+        # Every exported file under the preview run directory must carry the
+        # synthetic-demo marker in its filename.
         run_dir = ROOT / "outputs" / data["run"]
+        all_files = sorted(p for p in run_dir.rglob("*") if p.is_file())
+        check(bool(all_files), "preview run produces files on disk")
+        bad_names = [str(p.relative_to(run_dir)) for p in all_files
+                     if "synthetic-demo" not in p.name]
+        check(not bad_names, f"all preview export filenames contain synthetic-demo: {bad_names}")
     except BaseException:
         dump_log(log_path)
         raise
@@ -191,7 +263,7 @@ def main() -> int:
         for item in failures:
             print("  - " + item)
         return 1
-    print("PREVIEW SMOKE PASSED (synthetic preview only; real inference not tested)")
+    print("PREVIEW SMOKE PASSED (synthetic demo only; real inference not tested)")
     return 0
 
 

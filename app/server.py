@@ -60,8 +60,10 @@ OUTPUT_ROOT = ROOT / "outputs"
 # generated from scratch for UI/demo verification only.
 PREVIEW_MODE = "synthetic_preview_not_inference"
 PREVIEW_SIZE = 512
-PREVIEW_NOTICE = ("SYNTHETIC PREVIEW ONLY: generated shapes, no checkpoint "
+PREVIEW_HEADER_PX = 26
+PREVIEW_NOTICE = ("SYNTHETIC DEMO ONLY: generated shapes, no checkpoint "
                   "loaded, not model inference and not a segmentation score.")
+PREVIEW_STEM = "synthetic-demo_scene"
 
 CONFIG = load_config()
 MODEL_LOCK = threading.Lock()
@@ -135,12 +137,26 @@ def _synthetic_preview_scene() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return rgb, building_prob, water_prob
 
 
-def _stamp_preview_label(img: Image.Image) -> Image.Image:
-    """Burn an explicit label into illustrative preview PNGs."""
-    out = img.convert("RGB")
+def _label_preview_image(img: Image.Image, detail: str) -> Image.Image:
+    """Prepend a visible SYNTHETIC DEMO header without touching image pixels.
+
+    Extending the canvas keeps the original generated mask/probability values
+    byte-for-byte intact in the lower region for standalone preview exports.
+    """
+    label = f"SYNTHETIC DEMO - {detail}"
+    base = img
+    if base.mode not in ("L", "RGB"):
+        base = base.convert("RGB")
+    if base.mode == "L":
+        fill, text_fill = 0, 255
+    else:
+        fill, text_fill = (25, 16, 4), (255, 207, 138)
+    out = Image.new(base.mode, (base.width, base.height + PREVIEW_HEADER_PX),
+                    fill)
+    out.paste(base, (0, PREVIEW_HEADER_PX))
     draw = ImageDraw.Draw(out)
-    draw.rectangle([0, 0, out.width, 24], fill=(25, 16, 4))
-    draw.text((8, 6), "SYNTHETIC PREVIEW - NOT MODEL INFERENCE", fill=(255, 207, 138))
+    draw.rectangle([0, 0, base.width, PREVIEW_HEADER_PX - 1], fill=fill)
+    draw.text((8, 7), label, fill=text_fill)
     return out
 
 
@@ -148,15 +164,16 @@ def run_preview(payload: dict) -> dict:
     """Run the generated-shapes preview through the existing analysis/UI code.
 
     This deliberately reuses ``analyse``, ``overlay``/``mask_png``/``prob_png``
-    and the same summary schema so the upload UI can be demonstrated without a
-    checkpoint, while every response clearly carries the synthetic marker.
+    so the upload UI can be demonstrated without a checkpoint. Every artefact
+    is named/header-labeled synthetic-demo, and the preview CSV uses a
+    per-row SYNTHETIC DEMO marker and generated_score instead of confidence.
     """
     threshold = float(payload.get("threshold", 0.5))
     min_area = float(payload.get("min_area_m2", 20.0))
     gsd = payload.get("gsd_m")
     gsd = float(gsd) if gsd not in (None, "", 0, "0") else None
 
-    base_name = time.strftime("%Y%m%d-%H%M%S") + "-synthetic-preview"
+    base_name = time.strftime("%Y%m%d-%H%M%S") + "-synthetic-demo"
     run_name = base_name
     counter = 1
     while (OUTPUT_ROOT / run_name).exists():
@@ -180,17 +197,24 @@ def run_preview(payload: dict) -> dict:
     masks = {cls: res["mask"] for cls, res in analysed.items()}
     stats = dict(analysed["building"]["stats"])
     water_stats = analysed["water"]["stats"]
-    stem = "synthetic_preview_scene"
+    stem = PREVIEW_STEM
 
     Image.fromarray(rgb).save(run_dir / "inputs" / f"{stem}_input.png")
-    _stamp_preview_label(Image.fromarray(rgb)).save(
-        run_dir / "inputs" / f"{stem}_input_labeled.png")
-    _stamp_preview_label(Image.fromarray(overlay(rgb, masks, CLASSES))).save(
-        run_dir / "overlays" / f"{stem}_overlay.png")
+    _label_preview_image(
+        Image.fromarray(rgb), "GENERATED INPUT, NOT MODEL INFERENCE"
+    ).save(run_dir / "inputs" / f"{stem}_input_labeled.png")
+    _label_preview_image(
+        Image.fromarray(overlay(rgb, masks, CLASSES)),
+        "GENERATED OVERLAY, NOT MODEL INFERENCE",
+    ).save(run_dir / "overlays" / f"{stem}_overlay.png")
     for cls, res in analysed.items():
-        mask_png(res["mask"]).save(run_dir / "masks" / f"{stem}_{cls}_mask.png")
-        prob_png(probs[CLASS_ORDER.index(cls)]).save(
-            run_dir / "prob" / f"{stem}_{cls}_prob.png")
+        _label_preview_image(
+            mask_png(res["mask"]), "GENERATED MASK, NOT INFERENCE"
+        ).save(run_dir / "masks" / f"{stem}_{cls}_mask.png")
+        _label_preview_image(
+            prob_png(probs[CLASS_ORDER.index(cls)]),
+            "GENERATED SCORE MAP, NOT INFERENCE",
+        ).save(run_dir / "prob" / f"{stem}_{cls}_prob.png")
 
     stats["width"] = w
     stats["height_px"] = h
@@ -210,7 +234,7 @@ def run_preview(payload: dict) -> dict:
         },
     }
     stats["height"] = {"usable": False,
-                       "reason": "synthetic preview does not estimate height"}
+                       "reason": "synthetic demo does not estimate height"}
     stats["height_available"] = False
     stats["synthetic"] = True
     stats["mode"] = PREVIEW_MODE
@@ -230,15 +254,17 @@ def run_preview(payload: dict) -> dict:
         "mode": PREVIEW_MODE,
     }
 
-    with open(run_dir / "summary.csv", "w", newline="") as f:
+    summary_name = "synthetic-demo_summary.csv"
+    summary_path = f"/outputs/{run_name}/{summary_name}"
+    with open(run_dir / summary_name, "w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["image", "width", "height", "building_instances",
-                         "building_coverage_pct", "building_area_m2",
-                         "water_coverage_pct", "water_area_m2",
-                         "mean_height_m", "max_height_m", "volume_m3",
-                         "mean_confidence", "seconds"])
+        writer.writerow(["image", "synthetic_demo", "width", "height",
+                         "building_instances", "building_coverage_pct",
+                         "building_area_m2", "water_coverage_pct",
+                         "water_area_m2", "mean_height_m", "max_height_m",
+                         "volume_m3", "generated_score", "seconds"])
         writer.writerow([
-            result["name"], stats["width"], stats["height_px"],
+            result["name"], "SYNTHETIC DEMO", stats["width"], stats["height_px"],
             stats["instances"], stats["coverage_pct"], stats["total_area_m2"],
             water_stats["coverage_pct"], water_stats["total_area_m2"],
             "", "", "", stats["mean_confidence"], stats["seconds"],
@@ -246,6 +272,7 @@ def run_preview(payload: dict) -> dict:
     metadata = {
         "mode": PREVIEW_MODE,
         "synthetic": True,
+        "synthetic_demo": True,
         "checkpoint_used": False,
         "model_inference": False,
         "notice": PREVIEW_NOTICE,
@@ -254,24 +281,28 @@ def run_preview(payload: dict) -> dict:
         "min_area_m2": min_area,
         "gsd_m": gsd,
     }
-    with open(run_dir / "preview.json", "w") as f:
+    metadata_name = "synthetic-demo_preview.json"
+    metadata_path = f"/outputs/{run_name}/{metadata_name}"
+    with open(run_dir / metadata_name, "w") as f:
         json.dump(metadata, f, indent=2)
 
-    print(f"[app] synthetic preview {w}x{h} -> "
+    print(f"[app] synthetic demo {w}x{h} -> "
           f"{stats['instances']} generated buildings, "
           f"{water_stats['instances']} generated water region(s) "
           f"({stats['seconds']}s, no checkpoint)")
     return {
         "run": run_name,
         "results": [result],
-        "device": "none (synthetic preview, no model)",
+        "device": "none (synthetic demo, no model)",
         "phase": None,
         "mode": PREVIEW_MODE,
         "synthetic": True,
+        "synthetic_demo": True,
         "checkpoint_used": False,
         "model_inference": False,
         "notice": PREVIEW_NOTICE,
-        "metadata": f"/outputs/{run_name}/preview.json",
+        "summary": summary_path,
+        "metadata": metadata_path,
     }
 
 
@@ -494,6 +525,7 @@ class Handler(BaseHTTPRequestHandler):
                 "preview": {
                     "available": True,
                     "mode": PREVIEW_MODE,
+                    "synthetic_demo": True,
                     "notice": PREVIEW_NOTICE,
                     "checkpoint_required": False,
                     "model_inference": False,
