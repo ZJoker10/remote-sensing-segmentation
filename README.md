@@ -328,6 +328,31 @@ python tools/smoke_app.py            # real checkpoint app end-to-end on CPU (ne
 
 ---
 
+## Protocol comparison with `satellite-building-segmentation`
+
+Both repositories report a WHU building IoU, but they are **not comparable
+measurements** and are deliberately kept as two separate repos. No ablation
+table is published because an honest one cannot be computed from the committed
+artifacts: neither repo includes the WHU dataset, trained checkpoints, or
+encoder weights, and the two runs differ in resolution, architecture, training
+budget and aggregation.
+
+| Aspect | `remote-sensing-segmentation` (this repo) | `satellite-building-segmentation` |
+|---|---|---|
+| Headline | **0.8841 test IoU / 0.9385 F1** (phase 1 ResNet34 U-Net) | Reported **0.8083 ± 0.1412 IoU** (SatMAE++ ViT-L + SwinUNet, 30 epochs, full train) — no committed artifact contains this score; committed notebook outputs are a 3-epoch/5%-data quick run: **0.5603 ± 0.2900 on 16 test images** |
+| WHU splits | 4,736 train / 1,036 val / 2,416 test | 4,736 train / 1,036 val / 2,416 test |
+| Input resolution | 512×512 (native tiles) | resized to 256×256 (bilinear image, nearest mask) |
+| Threshold | sigmoid 0.5 | logit > 0.0 (sigmoid 0.5) |
+| Aggregation | **global pixel TP/FP/FN** pooled over all 2,416 test tiles (`SegmentationMetrics`, `tools/eval_whu_test.py`) | **per-image IoU**, then mean ± std across evaluated images; empty/empty tiles count as IoU = 1.0 (`union == 0 → 1`) |
+| Test coverage | all 2,416 tiles | committed code evaluates a `random.Random(42)` **16-image subset** (`cells 32–33`); full 2,416-tile evaluation is not in the notebook |
+| Reproducibility | needs authorized WHU data + `checkpoints/phase1_best.pth` (both gitignored) | needs authorized WHU data + SatMAE++ weights + rerun (checkpoint not committed) |
+
+**Decision: keep both repos, do not merge, do not quote 0.8841 vs 0.8083 as a
+head-to-head.** This repo is the production app/CLI with reproducible protocol
+scripts; the companion repo is a preserved SatMAE++/SwinUNet notebook
+experiment. Merging them into one leaderboard without an identical-protocol
+rerun would imply comparability that does not exist.
+
 ## Scope and limitations
 
 - **Buildings** are the strong result (0.884 IoU). Phase 5's building head is
