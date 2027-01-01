@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -54,6 +54,16 @@ from rs_core.visualize import mask_png, overlay, prob_png  # noqa: E402
 MAX_BODY_BYTES = 160 * 1024 * 1024
 APP_DIR = Path(__file__).resolve().parent
 OUTPUT_ROOT = ROOT / "outputs"
+
+# Clearly-labelled no-checkpoint demo mode. It never loads a model and never
+# consumes user uploads: both the scene and the ``probability`` maps are
+# generated from scratch for UI/demo verification only.
+PREVIEW_MODE = "synthetic_preview_not_inference"
+PREVIEW_SIZE = 512
+PREVIEW_HEADER_PX = 26
+PREVIEW_NOTICE = ("SYNTHETIC DEMO ONLY: generated shapes, no checkpoint "
+                  "loaded, not model inference and not a segmentation score.")
+PREVIEW_STEM = "synthetic-demo_scene"
 
 CONFIG = load_config()
 MODEL_LOCK = threading.Lock()
@@ -79,6 +89,221 @@ def decode_upload(data_url: str) -> np.ndarray:
     raw = base64.b64decode(data_url)
     img = Image.open(io.BytesIO(raw))
     return np.array(img.convert("RGB"), dtype=np.uint8)
+
+
+def _synthetic_preview_scene() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate a deterministic synthetic scene and matching shape maps.
+
+    This is not a model prediction: the RGB canvas, building rectangles and
+    water region are all drawn programmatically so the preview path has no
+    dataset, checkpoint, or user-image dependency.
+    """
+    size = PREVIEW_SIZE
+    yy, xx = np.mgrid[0:size, 0:size]
+    base = 52 + ((xx // 32 + yy // 32) % 2) * 6
+    rgb = np.empty((size, size, 3), dtype=np.uint8)
+    rgb[..., 0] = base
+    rgb[..., 1] = base + 22
+    rgb[..., 2] = base - 8
+
+    road = ((xx >= 150) & (xx < 174)) | ((yy >= 210) & (yy < 234))
+    rgb[road] = (116, 116, 112)
+
+    buildings = [
+        (52, 58, 142, 132, (188, 178, 164)),
+        (188, 52, 276, 126, (170, 166, 158)),
+        (318, 72, 410, 160, (205, 198, 184)),
+        (58, 282, 150, 366, (182, 174, 160)),
+        (206, 298, 312, 380, (194, 187, 174)),
+    ]
+    building_mask = np.zeros((size, size), dtype=bool)
+    for x0, y0, x1, y1, color in buildings:
+        # soft shadow strip for a plausible synthetic aerial look
+        rgb[y0 + 6:y1 + 6, x0 + 8:x1 + 8] = np.maximum(
+            rgb[y0 + 6:y1 + 6, x0 + 8:x1 + 8].astype(np.int16) - 28, 0
+        ).astype(np.uint8)
+        building_mask[y0:y1, x0:x1] = True
+        rgb[y0:y1, x0:x1] = color
+        rgb[y0:y0 + 4, x0:x1] = (128, 122, 112)
+
+    water_mask = ((xx > 372) & (yy > 250)) | ((yy > 420) & (xx > 250))
+    rgb[water_mask] = (34, 92, 142)
+    stripe = water_mask & (((xx + yy) // 14) % 2 == 0)
+    rgb[stripe] = (42, 108, 162)
+    building_mask &= ~water_mask
+
+    building_prob = np.where(building_mask, 0.93, 0.02).astype(np.float32)
+    water_prob = np.where(water_mask, 0.89, 0.02).astype(np.float32)
+    return rgb, building_prob, water_prob
+
+
+def _label_preview_image(img: Image.Image, detail: str) -> Image.Image:
+    """Prepend a visible SYNTHETIC DEMO header without touching image pixels.
+
+    Extending the canvas keeps the original generated mask/probability values
+    byte-for-byte intact in the lower region for standalone preview exports.
+    """
+    label = f"SYNTHETIC DEMO - {detail}"
+    base = img
+    if base.mode not in ("L", "RGB"):
+        base = base.convert("RGB")
+    if base.mode == "L":
+        fill, text_fill = 0, 255
+    else:
+        fill, text_fill = (25, 16, 4), (255, 207, 138)
+    out = Image.new(base.mode, (base.width, base.height + PREVIEW_HEADER_PX),
+                    fill)
+    out.paste(base, (0, PREVIEW_HEADER_PX))
+    draw = ImageDraw.Draw(out)
+    draw.rectangle([0, 0, base.width, PREVIEW_HEADER_PX - 1], fill=fill)
+    draw.text((8, 7), label, fill=text_fill)
+    return out
+
+
+def run_preview(payload: dict) -> dict:
+    """Run the generated-shapes preview through the existing analysis/UI code.
+
+    This deliberately reuses ``analyse``, ``overlay``/``mask_png``/``prob_png``
+    so the upload UI can be demonstrated without a checkpoint. Every artefact
+    is named/header-labeled synthetic-demo, and the preview CSV uses a
+    per-row SYNTHETIC DEMO marker and generated_score instead of confidence.
+    """
+    threshold = float(payload.get("threshold", 0.5))
+    min_area = float(payload.get("min_area_m2", 20.0))
+    gsd = payload.get("gsd_m")
+    gsd = float(gsd) if gsd not in (None, "", 0, "0") else None
+
+    base_name = time.strftime("%Y%m%d-%H%M%S") + "-synthetic-demo"
+    run_name = base_name
+    counter = 1
+    while (OUTPUT_ROOT / run_name).exists():
+        counter += 1
+        run_name = f"{base_name}-{counter}"
+    run_dir = OUTPUT_ROOT / run_name
+    for sub in ("masks", "overlays", "prob", "inputs"):
+        (run_dir / sub).mkdir(parents=True, exist_ok=True)
+
+    t0 = time.time()
+    rgb, building_prob, water_prob = _synthetic_preview_scene()
+    probs = np.stack([building_prob, water_prob], axis=0)
+    h, w = rgb.shape[:2]
+
+    analysed = {
+        "building": analyse(probs[0], threshold=threshold,
+                            gsd_m=gsd, min_area_m2=min_area),
+        "water": analyse(probs[1], threshold=threshold,
+                         gsd_m=gsd, min_area_m2=min_area),
+    }
+    masks = {cls: res["mask"] for cls, res in analysed.items()}
+    stats = dict(analysed["building"]["stats"])
+    water_stats = analysed["water"]["stats"]
+    stem = PREVIEW_STEM
+
+    Image.fromarray(rgb).save(run_dir / "inputs" / f"{stem}_input.png")
+    _label_preview_image(
+        Image.fromarray(rgb), "GENERATED INPUT, NOT MODEL INFERENCE"
+    ).save(run_dir / "inputs" / f"{stem}_input_labeled.png")
+    _label_preview_image(
+        Image.fromarray(overlay(rgb, masks, CLASSES)),
+        "GENERATED OVERLAY, NOT MODEL INFERENCE",
+    ).save(run_dir / "overlays" / f"{stem}_overlay.png")
+    for cls, res in analysed.items():
+        _label_preview_image(
+            mask_png(res["mask"]), "GENERATED MASK, NOT INFERENCE"
+        ).save(run_dir / "masks" / f"{stem}_{cls}_mask.png")
+        _label_preview_image(
+            prob_png(probs[CLASS_ORDER.index(cls)]),
+            "GENERATED SCORE MAP, NOT INFERENCE",
+        ).save(run_dir / "prob" / f"{stem}_{cls}_prob.png")
+
+    stats["width"] = w
+    stats["height_px"] = h
+    stats["seconds"] = round(time.time() - t0, 2)
+    stats["classes"] = {
+        "building": {
+            "coverage_pct": stats["coverage_pct"],
+            "instances": stats["instances"],
+            "area_m2": stats["total_area_m2"],
+            "available": True,
+        },
+        "water": {
+            "coverage_pct": water_stats["coverage_pct"],
+            "instances": water_stats["instances"],
+            "area_m2": water_stats["total_area_m2"],
+            "available": True,
+        },
+    }
+    stats["height"] = {"usable": False,
+                       "reason": "synthetic demo does not estimate height"}
+    stats["height_available"] = False
+    stats["synthetic"] = True
+    stats["mode"] = PREVIEW_MODE
+
+    result = {
+        "name": f"{stem}.png",
+        "stats": stats,
+        "instance_list": analysed["building"]["instances"][:500],
+        "water_instance_list": analysed["water"]["instances"][:200],
+        "input": f"/outputs/{run_name}/inputs/{stem}_input_labeled.png",
+        "overlay": f"/outputs/{run_name}/overlays/{stem}_overlay.png",
+        "masks": {cls: f"/outputs/{run_name}/masks/{stem}_{cls}_mask.png"
+                  for cls in analysed},
+        "probs": {cls: f"/outputs/{run_name}/prob/{stem}_{cls}_prob.png"
+                  for cls in analysed},
+        "synthetic": True,
+        "mode": PREVIEW_MODE,
+    }
+
+    summary_name = "synthetic-demo_summary.csv"
+    summary_path = f"/outputs/{run_name}/{summary_name}"
+    with open(run_dir / summary_name, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["image", "synthetic_demo", "width", "height",
+                         "building_instances", "building_coverage_pct",
+                         "building_area_m2", "water_coverage_pct",
+                         "water_area_m2", "mean_height_m", "max_height_m",
+                         "volume_m3", "generated_score", "seconds"])
+        writer.writerow([
+            result["name"], "SYNTHETIC DEMO", stats["width"], stats["height_px"],
+            stats["instances"], stats["coverage_pct"], stats["total_area_m2"],
+            water_stats["coverage_pct"], water_stats["total_area_m2"],
+            "", "", "", stats["mean_confidence"], stats["seconds"],
+        ])
+    metadata = {
+        "mode": PREVIEW_MODE,
+        "synthetic": True,
+        "synthetic_demo": True,
+        "checkpoint_used": False,
+        "model_inference": False,
+        "notice": PREVIEW_NOTICE,
+        "input_size_px": [w, h],
+        "threshold": threshold,
+        "min_area_m2": min_area,
+        "gsd_m": gsd,
+    }
+    metadata_name = "synthetic-demo_preview.json"
+    metadata_path = f"/outputs/{run_name}/{metadata_name}"
+    with open(run_dir / metadata_name, "w") as f:
+        json.dump(metadata, f, indent=2)
+
+    print(f"[app] synthetic demo {w}x{h} -> "
+          f"{stats['instances']} generated buildings, "
+          f"{water_stats['instances']} generated water region(s) "
+          f"({stats['seconds']}s, no checkpoint)")
+    return {
+        "run": run_name,
+        "results": [result],
+        "device": "none (synthetic demo, no model)",
+        "phase": None,
+        "mode": PREVIEW_MODE,
+        "synthetic": True,
+        "synthetic_demo": True,
+        "checkpoint_used": False,
+        "model_inference": False,
+        "notice": PREVIEW_NOTICE,
+        "summary": summary_path,
+        "metadata": metadata_path,
+    }
 
 
 def _resolve_sun(payload: dict) -> tuple[float, float, str] | None:
@@ -297,6 +522,14 @@ class Handler(BaseHTTPRequestHandler):
                 "height_method": HEIGHT_METHOD,
                 "height_note": HEIGHT_NOTE,
                 "gsd_m": CONFIG.get("data", {}).get("gsd_m"),
+                "preview": {
+                    "available": True,
+                    "mode": PREVIEW_MODE,
+                    "synthetic_demo": True,
+                    "notice": PREVIEW_NOTICE,
+                    "checkpoint_required": False,
+                    "model_inference": False,
+                },
             })
         elif route.startswith("/outputs/"):
             target = (ROOT / route.lstrip("/")).resolve()
@@ -308,7 +541,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path.split("?")[0] != "/api/segment":
+        route = self.path.split("?")[0]
+        if route not in ("/api/segment", "/api/preview"):
             self._json(404, {"error": "not found"})
             return
         try:
@@ -317,7 +551,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(413, {"error": f"bad payload size: {length}"})
                 return
             payload = json.loads(self.rfile.read(length))
-            self._json(200, run_batch(payload))
+            if route == "/api/preview":
+                self._json(200, run_preview(payload))
+            else:
+                self._json(200, run_batch(payload))
         except Exception as exc:  # noqa: BLE001 - surface the error in the UI
             traceback.print_exc()
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
